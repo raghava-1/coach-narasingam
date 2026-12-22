@@ -1,0 +1,272 @@
+"""
+Food logging service.
+
+Photo or text -> Claude identifies dishes -> IFCT nutrient lookup -> formatted reply.
+"""
+
+import json
+import logging
+from dataclasses import dataclass
+
+from app.llm.coach import get_llm
+from app.db.supabase import get_supabase
+
+logger = logging.getLogger(__name__)
+
+FOOD_VISION_SYSTEM = """You are a food identification expert specializing in Indian cuisine.
+Given a photo of a meal, identify every dish and estimate portion sizes.
+
+Reply ONLY with valid JSON -- no markdown, no explanation. Format:
+
+[
+  {"name": "dal tadka", "portion": "1 bowl (200g)", "grams": 200},
+  {"name": "jeera rice", "portion": "1 plate (250g)", "grams": 250}
+]
+
+Rules:
+- Use common Indian dish names (lowercase).
+- If you see roti/chapati, estimate count and weight (1 roti ~ 40g).
+- If a dish is unclear, give your best guess with a reasonable portion.
+- Always include "grams" as a number.
+- If the image is NOT food, reply with: []
+"""
+
+FOOD_TEXT_SYSTEM = """You are a food identification expert specializing in Indian cuisine.
+Given a text description of what someone ate, parse it into structured items.
+
+Reply ONLY with valid JSON -- no markdown, no explanation. Format:
+
+[
+  {"name": "dal tadka", "portion": "1 bowl (200g)", "grams": 200},
+  {"name": "jeera rice", "portion": "1 plate (250g)", "grams": 250}
+]
+
+Rules:
+- Use common Indian dish names (lowercase).
+- Convert casual descriptions: "2 rotis" -> {"name": "roti", "portion": "2 pieces (80g)", "grams": 80}
+- If quantities aren't specified, use typical Indian serving sizes.
+- Always include "grams" as a number.
+"""
+
+
+@dataclass
+class FoodItem:
+    name: str
+    portion: str
+    grams: float
+    calories: float = 0
+    protein: float = 0
+    carbs: float = 0
+    fat: float = 0
+    fibre: float = 0
+    matched: bool = False
+
+
+@dataclass
+class MealResult:
+    items: list[FoodItem]
+    total_calories: float = 0
+    total_protein: float = 0
+    total_carbs: float = 0
+    total_fat: float = 0
+    total_fibre: float = 0
+    confidence: str = "medium"
+
+
+async def identify_food_from_photo(image_data: bytes) -> list[dict]:
+    """Send photo to Claude Vision, get back identified dishes."""
+    llm = get_llm()
+    raw = await llm.vision(
+        system=FOOD_VISION_SYSTEM,
+        image_data=image_data,
+        prompt="What dishes are in this photo? Identify each item with portion size.",
+    )
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        logger.error(f"Failed to parse food vision response: {raw[:200]}")
+        return []
+
+
+async def identify_food_from_text(text: str) -> list[dict]:
+    """Send text description to Claude, get back identified dishes."""
+    llm = get_llm()
+    raw = await llm.chat(
+        system=FOOD_TEXT_SYSTEM,
+        messages=[{"role": "user", "content": text}],
+    )
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        logger.error(f"Failed to parse food text response: {raw[:200]}")
+        return []
+
+
+async def lookup_nutrients(items: list[dict]) -> list[FoodItem]:
+    """Match identified items against IFCT database and compute nutrients."""
+    db = get_supabase()
+    result_items = []
+
+    for item in items:
+        name = item.get("name", "unknown")
+        grams = item.get("grams", 100)
+        portion = item.get("portion", f"{grams}g")
+
+        food_item = FoodItem(name=name, portion=portion, grams=grams)
+
+        # Try fuzzy match against IFCT
+        try:
+            resp = db.table("ifct_foods").select("*").ilike("name", f"%{name}%").limit(1).execute()
+
+            if resp.data:
+                match = resp.data[0]
+                nutrients = match.get("nutrients", {})
+                scale = grams / 100  # IFCT is per 100g
+
+                food_item.calories = round((nutrients.get("energy_kcal", 0) or 0) * scale, 1)
+                food_item.protein = round((nutrients.get("protein_g", 0) or 0) * scale, 1)
+                food_item.carbs = round((nutrients.get("carbohydrate_g", 0) or 0) * scale, 1)
+                food_item.fat = round((nutrients.get("fat_g", 0) or 0) * scale, 1)
+                food_item.fibre = round((nutrients.get("fibre_g", 0) or 0) * scale, 1)
+                food_item.matched = True
+            else:
+                # No IFCT match -- use LLM estimate
+                food_item = await _llm_nutrient_estimate(food_item)
+
+        except Exception as e:
+            logger.error(f"IFCT lookup failed for {name}: {e}")
+            food_item = await _llm_nutrient_estimate(food_item)
+
+        result_items.append(food_item)
+
+    return result_items
+
+
+async def _llm_nutrient_estimate(item: FoodItem) -> FoodItem:
+    """Fallback: ask Claude to estimate nutrients when IFCT has no match."""
+    llm = get_llm()
+    raw = await llm.chat(
+        system="You are a nutrition expert. Estimate macronutrients for Indian foods. Reply ONLY with JSON.",
+        messages=[{
+            "role": "user",
+            "content": (
+                f"Estimate nutrients for {item.grams}g of {item.name}. "
+                "Reply JSON: {\"calories\": N, \"protein\": N, \"carbs\": N, \"fat\": N, \"fibre\": N}"
+            ),
+        }],
+        max_tokens=200,
+    )
+    try:
+        est = json.loads(raw)
+        item.calories = round(est.get("calories", 0), 1)
+        item.protein = round(est.get("protein", 0), 1)
+        item.carbs = round(est.get("carbs", 0), 1)
+        item.fat = round(est.get("fat", 0), 1)
+        item.fibre = round(est.get("fibre", 0), 1)
+    except json.JSONDecodeError:
+        logger.error(f"LLM nutrient estimate failed for {item.name}")
+    return item
+
+
+async def process_meal(
+    items_raw: list[dict],
+    meal_type: str = "snack",
+) -> MealResult:
+    """Full pipeline: identified items -> nutrient lookup -> totals."""
+    items = await lookup_nutrients(items_raw)
+
+    result = MealResult(items=items)
+    for item in items:
+        result.total_calories += item.calories
+        result.total_protein += item.protein
+        result.total_carbs += item.carbs
+        result.total_fat += item.fat
+        result.total_fibre += item.fibre
+
+    # Round totals
+    result.total_calories = round(result.total_calories, 1)
+    result.total_protein = round(result.total_protein, 1)
+    result.total_carbs = round(result.total_carbs, 1)
+    result.total_fat = round(result.total_fat, 1)
+    result.total_fibre = round(result.total_fibre, 1)
+
+    # Confidence based on IFCT match rate
+    matched = sum(1 for i in items if i.matched)
+    if items:
+        ratio = matched / len(items)
+        result.confidence = "high" if ratio >= 0.8 else "medium" if ratio >= 0.4 else "low"
+
+    return result
+
+
+def format_meal_reply(result: MealResult) -> str:
+    """Format the nutrient breakdown as a Telegram message."""
+    lines = ["🍽 *Meal logged*\n"]
+
+    for item in result.items:
+        marker = "✅" if item.matched else "🔶"
+        lines.append(f"{marker} *{item.name.title()}* ({item.portion})")
+        lines.append(f"   {item.calories} kcal | P {item.protein}g | F {item.fat}g | C {item.carbs}g | Fibre {item.fibre}g")
+
+    lines.append("")
+    lines.append("━━━━━━━━━━━━━━━")
+    lines.append(
+        f"*Total:* {result.total_calories} kcal | "
+        f"P {result.total_protein}g | F {result.total_fat}g | "
+        f"C {result.total_carbs}g | Fibre {result.total_fibre}g"
+    )
+
+    if result.confidence != "high":
+        lines.append(f"\n_Confidence: {result.confidence} -- reply to correct_")
+
+    return "\n".join(lines)
+
+
+async def save_meal_log(
+    telegram_id: int,
+    meal_type: str,
+    input_type: str,
+    raw_input: str,
+    result: MealResult,
+) -> None:
+    """Persist meal to Supabase."""
+    db = get_supabase()
+
+    # Find user
+    user_resp = db.table("users").select("id").eq("telegram_id", telegram_id).limit(1).execute()
+    if not user_resp.data:
+        logger.warning(f"No user found for telegram_id {telegram_id}, skipping save")
+        return
+
+    user_id = user_resp.data[0]["id"]
+
+    items_json = [
+        {
+            "name": item.name,
+            "portion": item.portion,
+            "grams": item.grams,
+            "calories": item.calories,
+            "protein": item.protein,
+            "carbs": item.carbs,
+            "fat": item.fat,
+            "fibre": item.fibre,
+            "matched": item.matched,
+        }
+        for item in result.items
+    ]
+
+    db.table("meal_logs").insert({
+        "user_id": user_id,
+        "meal_type": meal_type,
+        "input_type": input_type,
+        "raw_input": raw_input,
+        "items": items_json,
+        "total_calories": result.total_calories,
+        "total_protein": result.total_protein,
+        "total_carbs": result.total_carbs,
+        "total_fat": result.total_fat,
+        "total_fibre": result.total_fibre,
+        "confidence": result.confidence,
+    }).execute()
+
+    logger.info(f"Meal logged for user {user_id}: {result.total_calories} kcal")
