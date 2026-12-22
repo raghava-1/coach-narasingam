@@ -51,10 +51,13 @@ async def lifespan(app: FastAPI):
     await ptb_app.start()
     logger.info("Telegram bot started")
 
-    # --- set webhook ---
-    webhook_url = f"{settings.WEBHOOK_URL}/webhook"
-    await ptb_app.bot.set_webhook(url=webhook_url)
-    logger.info(f"Webhook set to {webhook_url}")
+    # --- set webhook (skip if URL not configured yet) ---
+    if settings.WEBHOOK_URL:
+        webhook_url = f"{settings.WEBHOOK_URL}/webhook"
+        await ptb_app.bot.set_webhook(url=webhook_url)
+        logger.info(f"Webhook set to {webhook_url}")
+    else:
+        logger.warning("WEBHOOK_URL not set -- skipping webhook registration")
 
     # --- start scheduler ---
     start_scheduler()
