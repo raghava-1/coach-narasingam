@@ -12,7 +12,10 @@
     "@telegram-apps/sdk": "^3.0.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
-    "react-router-dom": "^7.1.0"
+    "framer-motion": "^11.15.0",
+    "react-router-dom": "^7.1.0",
+    "react-swipeable": "^7.0.2",
+    "web-haptics": "^0.0.6"
   },
   "devDependencies": {
     "@types/react": "^19.0.0",
