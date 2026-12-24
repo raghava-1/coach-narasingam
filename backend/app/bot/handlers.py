@@ -97,7 +97,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         logger.error(f"Food photo handler error: {e}", exc_info=True)
         err_type = type(e).__name__
         await update.message.reply_text(
-            f"Something went wrong reading that photo ({err_type}). "
+            f"Something went wrong ({err_type}: {str(e)[:120]}). "
             "Try again or type what you ate."
         )
 
@@ -160,8 +160,10 @@ async def _handle_food_text(update: Update, text: str) -> None:
 
     except Exception as e:
         logger.error(f"Food text handler error: {e}", exc_info=True)
+        err_type = type(e).__name__
         await update.message.reply_text(
-            "Something went wrong. Try again or send a photo instead."
+            f"Something went wrong ({err_type}: {str(e)[:100]}). "
+            "Try again or send a photo instead."
         )
 
 
