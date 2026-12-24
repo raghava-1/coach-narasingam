@@ -10,7 +10,7 @@ import re
 from dataclasses import dataclass
 
 from app.llm.coach import get_llm
-from app.db.supabase import get_supabase
+from app.data.ifct_lookup import lookup as ifct_lookup
 
 logger = logging.getLogger(__name__)
 
@@ -110,14 +110,7 @@ async def identify_food_from_text(text: str) -> list[dict]:
 
 
 async def lookup_nutrients(items: list[dict]) -> list[FoodItem]:
-    """Match identified items against IFCT database and compute nutrients."""
-    # Try to get Supabase client; if it fails, skip DB entirely
-    db = None
-    try:
-        db = get_supabase()
-    except Exception as e:
-        logger.warning(f"Supabase unavailable, using LLM estimates only: {e}")
-
+    """Match identified items against IFCT local data, LLM fallback."""
     result_items = []
 
     for item in items:
@@ -127,31 +120,24 @@ async def lookup_nutrients(items: list[dict]) -> list[FoodItem]:
 
         food_item = FoodItem(name=name, portion=portion, grams=grams)
 
-        # Try fuzzy match against IFCT (only if DB is available)
-        matched = False
-        if db is not None:
-            try:
-                resp = db.table("ifct_foods").select("*").ilike("name", f"%{name}%").limit(1).execute()
+        # 1. Try local IFCT lookup (no network, no DB, instant)
+        try:
+            match = ifct_lookup(name, grams)
+            if match:
+                food_item.calories = match["calories"]
+                food_item.protein = match["protein"]
+                food_item.carbs = match["carbs"]
+                food_item.fat = match["fat"]
+                food_item.fibre = match["fibre"]
+                food_item.matched = True
+                logger.info(f"IFCT match: {name} -> {match['matched_name']}")
+                result_items.append(food_item)
+                continue
+        except Exception as e:
+            logger.error(f"IFCT lookup error for {name}: {e}")
 
-                if resp.data:
-                    match = resp.data[0]
-                    nutrients = match.get("nutrients", {})
-                    scale = grams / 100  # IFCT is per 100g
-
-                    food_item.calories = round((nutrients.get("energy_kcal", 0) or 0) * scale, 1)
-                    food_item.protein = round((nutrients.get("protein_g", 0) or 0) * scale, 1)
-                    food_item.carbs = round((nutrients.get("carbohydrate_g", 0) or 0) * scale, 1)
-                    food_item.fat = round((nutrients.get("fat_g", 0) or 0) * scale, 1)
-                    food_item.fibre = round((nutrients.get("fibre_g", 0) or 0) * scale, 1)
-                    food_item.matched = True
-                    matched = True
-
-            except Exception as e:
-                logger.error(f"IFCT lookup failed for {name}: {e}")
-
-        if not matched:
-            food_item = await _llm_nutrient_estimate(food_item)
-
+        # 2. Fallback: LLM estimate
+        food_item = await _llm_nutrient_estimate(food_item)
         result_items.append(food_item)
 
     return result_items
@@ -268,7 +254,12 @@ async def save_meal_log(
     result: MealResult,
 ) -> None:
     """Persist meal to Supabase."""
-    db = get_supabase()
+    try:
+        from app.db.supabase import get_supabase
+        db = get_supabase()
+    except Exception as e:
+        logger.warning(f"Supabase unavailable, skipping meal save: {e}")
+        return
 
     # Find user
     user_resp = db.table("users").select("id").eq("telegram_id", telegram_id).limit(1).execute()
