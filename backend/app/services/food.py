@@ -111,7 +111,13 @@ async def identify_food_from_text(text: str) -> list[dict]:
 
 async def lookup_nutrients(items: list[dict]) -> list[FoodItem]:
     """Match identified items against IFCT database and compute nutrients."""
-    db = get_supabase()
+    # Try to get Supabase client; if it fails, skip DB entirely
+    db = None
+    try:
+        db = get_supabase()
+    except Exception as e:
+        logger.warning(f"Supabase unavailable, using LLM estimates only: {e}")
+
     result_items = []
 
     for item in items:
@@ -121,27 +127,29 @@ async def lookup_nutrients(items: list[dict]) -> list[FoodItem]:
 
         food_item = FoodItem(name=name, portion=portion, grams=grams)
 
-        # Try fuzzy match against IFCT
-        try:
-            resp = db.table("ifct_foods").select("*").ilike("name", f"%{name}%").limit(1).execute()
+        # Try fuzzy match against IFCT (only if DB is available)
+        matched = False
+        if db is not None:
+            try:
+                resp = db.table("ifct_foods").select("*").ilike("name", f"%{name}%").limit(1).execute()
 
-            if resp.data:
-                match = resp.data[0]
-                nutrients = match.get("nutrients", {})
-                scale = grams / 100  # IFCT is per 100g
+                if resp.data:
+                    match = resp.data[0]
+                    nutrients = match.get("nutrients", {})
+                    scale = grams / 100  # IFCT is per 100g
 
-                food_item.calories = round((nutrients.get("energy_kcal", 0) or 0) * scale, 1)
-                food_item.protein = round((nutrients.get("protein_g", 0) or 0) * scale, 1)
-                food_item.carbs = round((nutrients.get("carbohydrate_g", 0) or 0) * scale, 1)
-                food_item.fat = round((nutrients.get("fat_g", 0) or 0) * scale, 1)
-                food_item.fibre = round((nutrients.get("fibre_g", 0) or 0) * scale, 1)
-                food_item.matched = True
-            else:
-                # No IFCT match -- use LLM estimate
-                food_item = await _llm_nutrient_estimate(food_item)
+                    food_item.calories = round((nutrients.get("energy_kcal", 0) or 0) * scale, 1)
+                    food_item.protein = round((nutrients.get("protein_g", 0) or 0) * scale, 1)
+                    food_item.carbs = round((nutrients.get("carbohydrate_g", 0) or 0) * scale, 1)
+                    food_item.fat = round((nutrients.get("fat_g", 0) or 0) * scale, 1)
+                    food_item.fibre = round((nutrients.get("fibre_g", 0) or 0) * scale, 1)
+                    food_item.matched = True
+                    matched = True
 
-        except Exception as e:
-            logger.error(f"IFCT lookup failed for {name}: {e}")
+            except Exception as e:
+                logger.error(f"IFCT lookup failed for {name}: {e}")
+
+        if not matched:
             food_item = await _llm_nutrient_estimate(food_item)
 
         result_items.append(food_item)
