@@ -159,32 +159,50 @@ async def lookup_nutrients(items: list[dict]) -> list[FoodItem]:
 
 async def _llm_nutrient_estimate(item: FoodItem) -> FoodItem:
     """Fallback: ask Claude to estimate nutrients when IFCT has no match."""
-    llm = get_llm()
-    raw = await llm.chat(
-        system="You are a nutrition expert. Estimate macronutrients for Indian foods. Reply ONLY with JSON.",
-        messages=[{
-            "role": "user",
-            "content": (
-                f"Estimate nutrients for {item.grams}g of {item.name}. "
-                "Reply JSON: {\"calories\": N, \"protein\": N, \"carbs\": N, \"fat\": N, \"fibre\": N}"
-            ),
-        }],
-        max_tokens=200,
-    )
-    # Strip markdown fences if present
-    text = raw.strip()
-    match = re.search(r"```(?:json)?\s*\n?(.*?)\n?\s*```", text, re.DOTALL)
-    if match:
-        text = match.group(1).strip()
     try:
-        est = json.loads(text)
-        item.calories = round(est.get("calories", 0), 1)
-        item.protein = round(est.get("protein", 0), 1)
-        item.carbs = round(est.get("carbs", 0), 1)
-        item.fat = round(est.get("fat", 0), 1)
-        item.fibre = round(est.get("fibre", 0), 1)
-    except json.JSONDecodeError:
-        logger.error(f"LLM nutrient estimate failed for {item.name}: {raw[:200]}")
+        llm = get_llm()
+        raw = await llm.chat(
+            system=(
+                "You are a nutrition expert specializing in Indian food. "
+                "Reply with ONLY a JSON object, no markdown, no explanation. "
+                "Example: {\"calories\": 180, \"protein\": 3.5, \"carbs\": 35, \"fat\": 2, \"fibre\": 1.5}"
+            ),
+            messages=[{
+                "role": "user",
+                "content": f"Nutrients for {item.grams}g of {item.name}?",
+            }],
+            max_tokens=200,
+        )
+
+        if not raw or not raw.strip():
+            logger.error(f"Empty LLM response for nutrient estimate of {item.name}")
+            return item
+
+        # Strip markdown fences if present
+        text = raw.strip()
+        fence = re.search(r"```(?:json)?\s*\n?(.*?)\n?\s*```", text, re.DOTALL)
+        if fence:
+            text = fence.group(1).strip()
+
+        # Also try to extract just the JSON object if there's surrounding text
+        obj_match = re.search(r"\{[^{}]+\}", text)
+        if obj_match:
+            text = obj_match.group(0)
+
+        parsed = json.loads(text)
+
+        # Handle both dict and list responses
+        est = parsed[0] if isinstance(parsed, list) else parsed
+
+        item.calories = round(float(est.get("calories", 0) or 0), 1)
+        item.protein = round(float(est.get("protein", 0) or 0), 1)
+        item.carbs = round(float(est.get("carbs", 0) or 0), 1)
+        item.fat = round(float(est.get("fat", 0) or 0), 1)
+        item.fibre = round(float(est.get("fibre", est.get("fiber", 0)) or 0), 1)
+
+    except Exception as e:
+        logger.error(f"LLM nutrient estimate failed for {item.name}: {type(e).__name__}: {e}")
+
     return item
 
 
