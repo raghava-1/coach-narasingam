@@ -211,9 +211,33 @@ _SUPPLEMENTARY: dict[str, dict] = {
     "rajma": {"kcal": 130, "protein": 7.0, "carbs": 18.0, "fat": 3.5, "fibre": 5.0},
     "rajma curry": {"kcal": 130, "protein": 7.0, "carbs": 18.0, "fat": 3.5, "fibre": 5.0},
     "kadhi": {"kcal": 60, "protein": 2.0, "carbs": 6.0, "fat": 3.0, "fibre": 0.5},
+    "aloo gobi": {"kcal": 95, "protein": 2.5, "carbs": 11.0, "fat": 5.0, "fibre": 2.5},
+    "aloo gobi curry": {"kcal": 95, "protein": 2.5, "carbs": 11.0, "fat": 5.0, "fibre": 2.5},
+    "aloo gobi sabzi": {"kcal": 95, "protein": 2.5, "carbs": 11.0, "fat": 5.0, "fibre": 2.5},
+    "baingan bharta": {"kcal": 100, "protein": 2.0, "carbs": 8.0, "fat": 7.0, "fibre": 3.0},
+    "bhindi masala": {"kcal": 90, "protein": 2.5, "carbs": 8.0, "fat": 5.5, "fibre": 3.0},
+    "lauki sabzi": {"kcal": 60, "protein": 1.5, "carbs": 6.0, "fat": 3.5, "fibre": 1.5},
+    "toor dal": {"kcal": 110, "protein": 7.0, "carbs": 15.0, "fat": 2.5, "fibre": 3.0},
+    "moong dal": {"kcal": 100, "protein": 7.0, "carbs": 14.0, "fat": 2.0, "fibre": 2.5},
+    "masoor dal": {"kcal": 105, "protein": 7.0, "carbs": 14.0, "fat": 2.5, "fibre": 2.5},
     "chicken curry": {"kcal": 150, "protein": 15.0, "carbs": 5.0, "fat": 8.0, "fibre": 0.5},
+    "mutton curry": {"kcal": 180, "protein": 18.0, "carbs": 5.0, "fat": 10.0, "fibre": 0.5},
+    "fish curry": {"kcal": 120, "protein": 14.0, "carbs": 5.0, "fat": 5.0, "fibre": 0.5},
     "egg curry": {"kcal": 130, "protein": 9.0, "carbs": 5.0, "fat": 8.0, "fibre": 0.5},
     "chicken biryani": {"kcal": 200, "protein": 12.0, "carbs": 24.0, "fat": 6.0, "fibre": 0.5},
+    "mutton biryani": {"kcal": 210, "protein": 13.0, "carbs": 23.0, "fat": 7.0, "fibre": 0.5},
+    "veg biryani": {"kcal": 160, "protein": 4.0, "carbs": 26.0, "fat": 5.0, "fibre": 2.0},
+    # Bhurji / stir-fry style
+    "egg bhurji": {"kcal": 150, "protein": 11.0, "carbs": 2.0, "fat": 11.0, "fibre": 0.3},
+    "paneer bhurji": {"kcal": 200, "protein": 12.0, "carbs": 4.0, "fat": 15.0, "fibre": 0.5},
+    "aloo bhurji": {"kcal": 120, "protein": 2.5, "carbs": 15.0, "fat": 6.0, "fibre": 2.0},
+    "bhurji": {"kcal": 150, "protein": 11.0, "carbs": 2.0, "fat": 11.0, "fibre": 0.3},
+    # Mixed veggie dishes (catch-all for LLM-generated compound names)
+    "mixed vegetable curry": {"kcal": 80, "protein": 2.5, "carbs": 10.0, "fat": 3.5, "fibre": 2.5},
+    "vegetable curry": {"kcal": 80, "protein": 2.5, "carbs": 10.0, "fat": 3.5, "fibre": 2.5},
+    "sabzi": {"kcal": 80, "protein": 2.5, "carbs": 10.0, "fat": 3.5, "fibre": 2.5},
+    "mixed sabzi": {"kcal": 80, "protein": 2.5, "carbs": 10.0, "fat": 3.5, "fibre": 2.5},
+    "vegetable stir fry": {"kcal": 85, "protein": 2.5, "carbs": 9.0, "fat": 4.5, "fibre": 2.5},
 }
 
 
@@ -232,17 +256,34 @@ def _fuzzy_find(query: str, threshold: float = 0.55, _from_dish_map: bool = Fals
         if result:
             return result
 
-    # 3. Substring match -- prefer longer matches
+    # 3. Substring match -- but require significant overlap
     candidates = []
     for name, code in _NAME_INDEX.items():
-        if q in name or name in q:
-            candidates.append((len(name), name, code))
+        if q == name:
+            return code
+        # Only accept substring matches where the shorter string is at least
+        # 60% of the longer one (prevents "egg" matching "eggplant" etc)
+        shorter, longer = (q, name) if len(q) <= len(name) else (name, q)
+        if shorter in longer and len(shorter) / len(longer) >= 0.5:
+            candidates.append((abs(len(name) - len(q)), name, code))
     if candidates:
-        # Shortest name that contains or is contained by query -> most specific
-        candidates.sort(key=lambda x: abs(len(x[1]) - len(q)))
+        candidates.sort(key=lambda x: x[0])
         return candidates[0][2]
 
-    # 4. Sequence matching
+    # 4. For multi-word queries (compound dishes), try the main keyword
+    words = q.split()
+    if len(words) >= 2 and not _from_dish_map:
+        # Try each word as a standalone lookup (skip generic words)
+        skip = {"curry", "sabzi", "masala", "fry", "bhurji", "gravy",
+                "dry", "wet", "fried", "roasted", "boiled", "steamed",
+                "cooked", "raw", "fresh", "small", "large", "medium",
+                "hot", "cold", "spicy", "mild", "plain", "mixed", "with"}
+        for word in words:
+            if word not in skip and len(word) > 2 and word in _NAME_INDEX:
+                return _NAME_INDEX[word]
+
+    # 5. Sequence matching -- higher threshold for multi-word queries
+    effective_threshold = threshold if len(words) <= 2 else 0.70
     best_score = 0
     best_code = None
     for name, code in _NAME_INDEX.items():
@@ -251,8 +292,61 @@ def _fuzzy_find(query: str, threshold: float = 0.55, _from_dish_map: bool = Fals
             best_score = score
             best_code = code
 
-    if best_score >= threshold:
+    if best_score >= effective_threshold:
         return best_code
+
+    return None
+
+
+def _match_supplementary(query: str) -> str | None:
+    """Match a query against supplementary dict with partial matching.
+
+    Handles compound LLM-generated names like 'aloo gobi gajar tamatar curry'
+    by matching against simpler supplementary entries like 'aloo curry' or 'gobi curry'.
+    """
+    q = query.lower().strip()
+
+    # 1. Exact match
+    if q in _SUPPLEMENTARY:
+        return q
+
+    # 2. Partial key matching -- check if any supplementary key is contained in query
+    #    or if the query is contained in any supplementary key.
+    #    Prefer longer (more specific) matches.
+    candidates = []
+    for key in _SUPPLEMENTARY:
+        if key in q:
+            candidates.append((len(key), key))
+        elif q in key:
+            candidates.append((len(key), key))
+
+    if candidates:
+        # Longest match wins (more specific)
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        return candidates[0][1]
+
+    # 3. Word-overlap matching for compound names
+    #    "aloo gobi gajar tamatar curry" should match "vegetable curry" or "aloo curry"
+    q_words = set(q.split())
+    skip_words = {"and", "with", "in", "the", "a", "of", "or"}
+    q_words -= skip_words
+    best_match = None
+    best_overlap = 0
+
+    for key in _SUPPLEMENTARY:
+        key_words = set(key.split()) - skip_words
+        overlap = len(q_words & key_words)
+        # Need at least 1 word match, and match must be significant
+        # relative to the key's word count
+        if overlap > 0 and overlap >= len(key_words) * 0.5:
+            # Prefer higher overlap ratio relative to key length
+            score = overlap / len(key_words)
+            if score > best_overlap:
+                best_overlap = score
+                best_match = key
+
+    if best_match and best_overlap >= 0.5:
+        return best_match
 
     return None
 
@@ -272,8 +366,10 @@ def lookup(name: str, grams: float) -> dict | None:
     q = name.lower().strip()
 
     # 1. Check supplementary database first (cooked dishes not in IFCT)
-    if q in _SUPPLEMENTARY:
-        s = _SUPPLEMENTARY[q]
+    # 1a. Exact match
+    supp_key = _match_supplementary(q)
+    if supp_key:
+        s = _SUPPLEMENTARY[supp_key]
         scale = grams / 100.0
         return {
             "calories": round(s["kcal"] * scale, 1),
