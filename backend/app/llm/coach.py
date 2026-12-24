@@ -28,7 +28,7 @@ class ClaudeLLM(BaseLLM):
 
     def __init__(self):
         self.client = AsyncAnthropic(api_key=settings.ANTHROPIC_API_KEY)
-        self.model = "claude-3-5-sonnet-20241022"
+        self.model = "claude-haiku-5-5"
 
     async def chat(self, system: str, messages: list[dict], max_tokens: int = 1024) -> str:
         response = await self.client.messages.create(
