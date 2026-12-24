@@ -23,6 +23,14 @@ class BaseLLM(ABC):
         ...
 
 
+def _extract_text(response) -> str:
+    """Extract text from API response, skipping any ThinkingBlocks."""
+    for block in response.content:
+        if hasattr(block, "text"):
+            return block.text
+    return ""
+
+
 class ClaudeLLM(BaseLLM):
     """Claude API implementation (default)."""
 
@@ -37,7 +45,7 @@ class ClaudeLLM(BaseLLM):
             system=system,
             messages=messages,
         )
-        return response.content[0].text
+        return _extract_text(response)
 
     async def vision(self, system: str, image_data: bytes, prompt: str) -> str:
         import base64
@@ -64,7 +72,7 @@ class ClaudeLLM(BaseLLM):
                 }
             ],
         )
-        return response.content[0].text
+        return _extract_text(response)
 
 
 def get_llm() -> BaseLLM:
