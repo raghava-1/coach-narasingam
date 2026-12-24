@@ -7,6 +7,7 @@ One process runs:
   - APScheduler (for nudges)
 """
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 
@@ -79,11 +80,23 @@ app = FastAPI(title="Coach Narasingam", lifespan=lifespan)
 
 @app.post("/webhook")
 async def telegram_webhook(request: Request) -> Response:
-    """Receive Telegram updates via webhook."""
+    """Receive Telegram updates via webhook.
+
+    Returns 200 immediately so Telegram doesn't retry.
+    Processing runs in the background.
+    """
     data = await request.json()
     update = Update.de_json(data, ptb_app.bot)
-    await ptb_app.process_update(update)
+    asyncio.create_task(_process_update_safe(update))
     return Response(status_code=200)
+
+
+async def _process_update_safe(update: Update) -> None:
+    """Process update with error logging (background task)."""
+    try:
+        await ptb_app.process_update(update)
+    except Exception:
+        logger.error("Error processing update", exc_info=True)
 
 
 @app.get("/health")
