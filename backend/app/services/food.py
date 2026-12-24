@@ -6,12 +6,27 @@ Photo or text -> Claude identifies dishes -> IFCT nutrient lookup -> formatted r
 
 import json
 import logging
+import re
 from dataclasses import dataclass
 
 from app.llm.coach import get_llm
 from app.db.supabase import get_supabase
 
 logger = logging.getLogger(__name__)
+
+
+def _extract_json(raw: str) -> list[dict]:
+    """Parse JSON from LLM response, handling markdown code blocks."""
+    text = raw.strip()
+    # Strip markdown code fences if present
+    match = re.search(r"```(?:json)?\s*\n?(.*?)\n?\s*```", text, re.DOTALL)
+    if match:
+        text = match.group(1).strip()
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        logger.error(f"Failed to parse LLM JSON: {raw[:300]}")
+        return []
 
 FOOD_VISION_SYSTEM = """You are a food identification expert specializing in Indian cuisine.
 Given a photo of a meal, identify every dish and estimate portion sizes.
@@ -81,11 +96,7 @@ async def identify_food_from_photo(image_data: bytes) -> list[dict]:
         image_data=image_data,
         prompt="What dishes are in this photo? Identify each item with portion size.",
     )
-    try:
-        return json.loads(raw)
-    except json.JSONDecodeError:
-        logger.error(f"Failed to parse food vision response: {raw[:200]}")
-        return []
+    return _extract_json(raw)
 
 
 async def identify_food_from_text(text: str) -> list[dict]:
@@ -95,11 +106,7 @@ async def identify_food_from_text(text: str) -> list[dict]:
         system=FOOD_TEXT_SYSTEM,
         messages=[{"role": "user", "content": text}],
     )
-    try:
-        return json.loads(raw)
-    except json.JSONDecodeError:
-        logger.error(f"Failed to parse food text response: {raw[:200]}")
-        return []
+    return _extract_json(raw)
 
 
 async def lookup_nutrients(items: list[dict]) -> list[FoodItem]:
@@ -156,15 +163,20 @@ async def _llm_nutrient_estimate(item: FoodItem) -> FoodItem:
         }],
         max_tokens=200,
     )
+    # Strip markdown fences if present
+    text = raw.strip()
+    match = re.search(r"```(?:json)?\s*\n?(.*?)\n?\s*```", text, re.DOTALL)
+    if match:
+        text = match.group(1).strip()
     try:
-        est = json.loads(raw)
+        est = json.loads(text)
         item.calories = round(est.get("calories", 0), 1)
         item.protein = round(est.get("protein", 0), 1)
         item.carbs = round(est.get("carbs", 0), 1)
         item.fat = round(est.get("fat", 0), 1)
         item.fibre = round(est.get("fibre", 0), 1)
     except json.JSONDecodeError:
-        logger.error(f"LLM nutrient estimate failed for {item.name}")
+        logger.error(f"LLM nutrient estimate failed for {item.name}: {raw[:200]}")
     return item
 
 
